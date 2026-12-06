@@ -45,6 +45,8 @@ export type {
   SiwsAgentVerification,
   AgentScope,
   AgentOAuthStore,
+  AgentPkcePair,
+  BuildAgentAuthorizationUrlOptions,
 } from "./agent-oauth";
 
 // ---------------------------------------------------------------------------
@@ -106,6 +108,10 @@ export {
   InMemoryAgentOAuthStore,
   validateAgentScopes,
   buildAgentAuthorizationUrl,
+  generateOAuthState,
+  verifyOAuthState,
+  generateAgentPkcePair,
+  verifyAgentPkceChallenge,
   AGENT_SCOPES,
   VALID_AGENT_SCOPES,
 } from "./agent-oauth";

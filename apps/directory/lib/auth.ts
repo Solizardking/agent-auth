@@ -13,6 +13,20 @@ const BASE_URL =
 
 export const auth = betterAuth({
   baseURL: BASE_URL,
+  // BFF pattern: the browser only ever holds the better-auth session
+  // cookie — OAuth access/ID tokens stay server-side (DB + this server)
+  // and are never returned to or stored by the SPA. Pin the cookie
+  // attributes explicitly instead of relying on framework defaults:
+  // HttpOnly (no JS access), SameSite=Lax (CSRF resistance while keeping
+  // the OAuth redirect-back working), and Secure whenever the base URL
+  // is https (production). Secure is left off for local http dev only.
+  advanced: {
+    defaultCookieAttributes: {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: BASE_URL.startsWith("https://"),
+    },
+  },
   database: drizzleAdapter(db, {
     provider: "pg",
     schema,

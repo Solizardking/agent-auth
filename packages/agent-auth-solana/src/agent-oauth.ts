@@ -10,7 +10,7 @@
 
 import nacl from "tweetnacl";
 import bs58 from "bs58";
-import { createHash } from "crypto";
+import { createHash, randomBytes, timingSafeEqual } from "crypto";
 import { buildSiwsMessage } from "./siws-impl";
 import type { SolanaSignInInput } from "./siws-impl";
 import {
@@ -146,28 +146,39 @@ export interface AgentOAuthStore {
 // In-memory store (default)
 // ---------------------------------------------------------------------------
 
+/**
+ * Sessions are keyed by the SHA-256 hash of the session id, never by the
+ * raw id: a memory dump or log of the store must not yield usable session
+ * ids (same reason password stores hash credentials at rest).
+ */
+function sessionKey(sessionId: string): string {
+  return createHash("sha256").update(sessionId).digest("hex");
+}
+
 export class InMemoryAgentOAuthStore implements AgentOAuthStore {
   private sessions = new Map<string, AgentOAuthSession>();
   private walletIndex = new Map<string, Set<string>>();
 
   async createSession(session: AgentOAuthSession): Promise<void> {
-    this.sessions.set(session.sessionId, session);
+    const key = sessionKey(session.sessionId);
+    this.sessions.set(key, session);
     const walletSessions = this.walletIndex.get(session.walletAddress) ?? new Set();
-    walletSessions.add(session.sessionId);
+    walletSessions.add(key);
     this.walletIndex.set(session.walletAddress, walletSessions);
   }
 
   async getSession(sessionId: string): Promise<AgentOAuthSession | null> {
-    return this.sessions.get(sessionId) ?? null;
+    return this.sessions.get(sessionKey(sessionId)) ?? null;
   }
 
   async deleteSession(sessionId: string): Promise<void> {
-    const session = this.sessions.get(sessionId);
+    const key = sessionKey(sessionId);
+    const session = this.sessions.get(key);
     if (session) {
-      this.sessions.delete(sessionId);
+      this.sessions.delete(key);
       const walletSessions = this.walletIndex.get(session.walletAddress);
       if (walletSessions) {
-        walletSessions.delete(sessionId);
+        walletSessions.delete(key);
         if (walletSessions.size === 0) {
           this.walletIndex.delete(session.walletAddress);
         }
@@ -252,10 +263,10 @@ export async function createAgentOAuthSession(
 ): Promise<AgentOAuthSession> {
   const now = Date.now();
   const session: AgentOAuthSession = {
-    sessionId: createHash("sha256")
-      .update(`${verification.walletAddress}:${clientId}:${now}:${verification.nonce}`)
-      .digest("hex")
-      .slice(0, 32),
+    // Session ids must be unguessable: 256 bits from the CSPRNG.
+    // Never derive them from wallet + client + timestamp + nonce — that
+    // combination is public or low-entropy and made ids predictable.
+    sessionId: randomBytes(32).toString("hex"),
     walletAddress: verification.walletAddress,
     agentAsset: verification.agentAsset,
     agentVerified: verification.agentVerified,
@@ -297,28 +308,93 @@ export function validateAgentScopes(requestedScopes: string[]): {
 }
 
 /**
- * Generate an OAuth authorization endpoint URL for agent SIWS flow.
+ * Generate a random OAuth `state` value. State is CSRF protection for the
+ * authorization flow: generate it server-side, bind it to the caller's
+ * session, and verify it on the callback with {@link verifyOAuthState}.
+ * Never accept a caller-invented state without verifying it.
+ */
+export function generateOAuthState(): string {
+  return randomBytes(32).toString("base64url");
+}
+
+/** Timing-safe verification of an OAuth `state` value. */
+export function verifyOAuthState(expected: string, actual: string): boolean {
+  if (!expected || !actual) return false;
+  const a = Buffer.from(expected);
+  const b = Buffer.from(actual);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+export interface AgentPkcePair {
+  /** Keep secret (server/BFF-side or confidential client); send only the challenge. */
+  codeVerifier: string;
+  codeChallenge: string;
+  codeChallengeMethod: "S256";
+}
+
+/**
+ * Generate a PKCE pair (RFC 7636, S256 only — `plain` is not supported).
+ * Public clients (SPAs, CLIs, agents) must use PKCE; in the BFF pattern the
+ * verifier never leaves the server.
+ */
+export function generateAgentPkcePair(): AgentPkcePair {
+  const codeVerifier = randomBytes(32).toString("base64url"); // 43 chars
+  const codeChallenge = createHash("sha256").update(codeVerifier).digest("base64url");
+  return { codeVerifier, codeChallenge, codeChallengeMethod: "S256" };
+}
+
+/** Verify a PKCE code verifier against a stored S256 challenge. */
+export function verifyAgentPkceChallenge(codeVerifier: string, expectedChallenge: string): boolean {
+  if (!codeVerifier || !expectedChallenge) return false;
+  const actual = createHash("sha256").update(codeVerifier).digest();
+  const expected = Buffer.from(expectedChallenge, "base64url");
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+export interface BuildAgentAuthorizationUrlOptions {
+  clientId: string;
+  redirectUri: string;
+  /**
+   * CSRF state. If omitted, one is generated and returned so the caller can
+   * bind it to the session and verify it on the callback.
+   */
+  state?: string;
+  scopes?: string[];
+  /** PKCE challenge from {@link generateAgentPkcePair}. Strongly recommended; required for public clients. */
+  codeChallenge?: string;
+}
+
+/**
+ * Generate an OAuth authorization endpoint URL for the agent SIWS flow.
+ *
+ * Security notes (BFF pattern):
+ * - Wallet addresses and agent asset ids are identity data — they must NOT
+ *   travel in URLs (URLs are logged by browsers, proxies, and servers).
+ *   Bind them server-side to the flow via the session/nonce instead.
+ *   (Earlier versions put `wallet_address`/`agent_asset` in the query
+ *   string; that leak is removed.)
+ * - Always send a PKCE `code_challenge` (S256) for public clients.
+ *
+ * Returns the URL and the state that must be verified on the callback.
  */
 export function buildAgentAuthorizationUrl(
-  clientId: string,
-  redirectUri: string,
-  state: string,
-  walletAddress: string,
-  agentAsset?: string,
-  scopes?: string[],
-): string {
+  options: BuildAgentAuthorizationUrlOptions,
+): { url: string; state: string } {
+  const state = options.state ?? generateOAuthState();
   const params = new URLSearchParams({
     response_type: "code",
-    client_id: clientId,
-    redirect_uri: redirectUri,
+    client_id: options.clientId,
+    redirect_uri: options.redirectUri,
     state,
-    wallet_address: walletAddress,
   });
 
-  if (agentAsset) params.set("agent_asset", agentAsset);
-  if (scopes?.length) params.set("scope", scopes.join(" "));
+  if (options.scopes?.length) params.set("scope", options.scopes.join(" "));
+  if (options.codeChallenge) {
+    params.set("code_challenge", options.codeChallenge);
+    params.set("code_challenge_method", "S256");
+  }
 
-  return `?${params.toString()}`;
+  return { url: `?${params.toString()}`, state };
 }
 
 // ---------------------------------------------------------------------------
