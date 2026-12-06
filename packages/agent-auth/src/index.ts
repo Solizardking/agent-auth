@@ -184,3 +184,17 @@ export type * from "./types";
 export { verifyAgentRequest } from "./verify-agent-request";
 export { agentError, AGENT_AUTH_ERROR_CODES } from "./errors";
 export { asyncResult, streamResult } from "./execute-helpers";
+export {
+  generateBffSessionId,
+  generateOAuthState,
+  generateCsrfToken,
+  serializeBffSessionCookie,
+  clearBffSessionCookie,
+  serializeCsrfCookie,
+  parseCookieHeader,
+  verifyCsrfToken,
+  generatePkcePair,
+  verifyPkceChallenge,
+  timingSafeEqualString,
+} from "./bff";
+export type { BffSessionCookieOptions, PkcePair } from "./bff";
